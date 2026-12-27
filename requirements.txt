@@ -3,3 +3,4 @@ spotipy
 yt-dlp
 requests
 python-dotenv
+spotdl
