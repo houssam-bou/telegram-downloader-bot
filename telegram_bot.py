@@ -1,169 +1,262 @@
+import asyncio
+import logging
 import os
-import time
-import requests
-import glob
+import re
 import subprocess
+import sys
+import tempfile
 import traceback
+from pathlib import Path
 
+import requests
+import spotipy
+import yt_dlp
+from dotenv import load_dotenv
+from spotipy.oauth2 import SpotifyClientCredentials
 from telegram import Update
 from telegram.ext import ApplicationBuilder, ContextTypes, MessageHandler, filters
 
-import spotipy
-from spotipy.oauth2 import SpotifyClientCredentials
-import yt_dlp
+load_dotenv()
 
-# Bot Token
-BOT_TOKEN = "..."
+logging.basicConfig(
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
 
-# Spotify API credentials
-SPOTIFY_CLIENT_ID = "..."
-SPOTIFY_CLIENT_SECRET = "..."
+# Configuration (set these in the hosting platform's Env tab or in a local .env file)
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", "").strip()
+SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
+FFMPEG_PATH = os.getenv("FFMPEG_PATH", "").strip()
+try:
+    DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT", "900"))
+except ValueError:
+    DOWNLOAD_TIMEOUT = 900
 
-# Spotify API client
-spotify_auth = SpotifyClientCredentials(
-    client_id=SPOTIFY_CLIENT_ID, client_secret=SPOTIFY_CLIENT_SECRET)
-spotify = spotipy.Spotify(auth_manager=spotify_auth)
+TELEGRAM_AUDIO_LIMIT = 50 * 1024 * 1024  # 50 MB max upload for bot-sent audio
 
-def get_tracks_from_album(url):
-    try:
-        album_id = url.split("/album/")[1].split("?")[0]
-        album = spotify.album(album_id)
-        return album["tracks"]["items"]
-    except Exception as e:
-        print("Album error:", e)
-        return []
+SPOTIFY_URL_RE = re.compile(
+    r"(?:https?://(?:open\.)?spotify\.com/(?:(?:intl-)?[a-z]{2}/)?|spotify:)"
+    r"(track|album|playlist)[/:]([A-Za-z0-9]{22})",
+    re.IGNORECASE,
+)
+SOCIAL_DOMAINS = ("tiktok.com", "instagram.com")
 
-def get_tracks_from_playlist(url):
-    try:
-        playlist_id = url.split("/playlist/")[1].split("?")[0]
-        playlist = spotify.playlist_tracks(playlist_id)
-        return [item["track"] for item in playlist["items"] if item["track"]]
-    except Exception as e:
-        print("Playlist error:", e)
-        return []
+_spotify_client = None
 
-def download_spotify_mp3s(track_urls):
-    try:
-        for f in glob.glob("*.mp3"):
-            os.remove(f)
-        ffmpeg_path = r"..."
-        process = subprocess.Popen(
-            ["python", "-m", "spotdl", "--ffmpeg", ffmpeg_path, *track_urls],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True
+
+def get_spotify_client():
+    """Create the Spotipy client lazily, only when credentials are configured."""
+    global _spotify_client
+    if _spotify_client is None:
+        auth = SpotifyClientCredentials(
+            client_id=SPOTIFY_CLIENT_ID,
+            client_secret=SPOTIFY_CLIENT_SECRET,
         )
-        stdout, stderr = process.communicate()
+        _spotify_client = spotipy.Spotify(auth_manager=auth)
+    return _spotify_client
 
-        print("spotdl stdout:", stdout)
-        print("spotdl stderr:", stderr)
 
-        if process.returncode != 0:
-            print(f"spotdl exited with code {process.returncode}")
-            return []
+def get_spotify_track_info(track_id):
+    """Return title / performer / cover URL for a track ID.
 
-        return glob.glob("*.mp3")
-    except Exception as e:
-        print("Download error:", e)
-        traceback.print_exc()
-        return []
+    Uses the official Spotify Web API when credentials are set, and falls back to
+    Spotify's public oEmbed endpoint otherwise (no authentication required).
+    """
+    if SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET:
+        try:
+            track = get_spotify_client().track(track_id)
+            images = (track.get("album") or {}).get("images") or []
+            artists = track.get("artists") or []
+            return {
+                "title": track.get("name") or "Spotify track",
+                "performer": artists[0].get("name") if artists else None,
+                "image_url": images[0]["url"] if images else None,
+            }
+        except Exception as exc:
+            logger.warning("Spotify Web API lookup failed for %s: %s", track_id, exc)
 
-def download_image(url, filename="cover.jpg"):
     try:
-        img_data = requests.get(url).content
-        with open(filename, 'wb') as f:
-            f.write(img_data)
-        return filename
-    except Exception as e:
-        print("Image download error:", e)
+        response = requests.get(
+            "https://open.spotify.com/oembed",
+            params={"url": f"https://open.spotify.com/track/{track_id}"},
+            timeout=10,
+        )
+        response.raise_for_status()
+        data = response.json()
+        return {
+            "title": data.get("title") or "Spotify track",
+            "performer": None,
+            "image_url": data.get("thumbnail_url"),
+        }
+    except Exception as exc:
+        logger.warning("Spotify oEmbed lookup failed for %s: %s", track_id, exc)
+        return {"title": "Spotify track", "performer": None, "image_url": None}
+
+
+def download_spotify_mp3s(spotify_url, output_dir):
+    """Download a Spotify track/album/playlist to MP3s named by Spotify track ID."""
+    cmd = [
+        sys.executable, "-m", "spotdl", "download",
+        spotify_url,
+        "--format", "mp3",
+        "--output", os.path.join(output_dir, "{track-id}.{output-ext}"),
+    ]
+    if FFMPEG_PATH:
+        cmd.extend(["--ffmpeg", FFMPEG_PATH])
+    if SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET:
+        cmd.extend(["--client-id", SPOTIFY_CLIENT_ID, "--client-secret", SPOTIFY_CLIENT_SECRET])
+
+    try:
+        process = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=DOWNLOAD_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        logger.error("spotdl timed out after %ss for %s", DOWNLOAD_TIMEOUT, spotify_url)
+        return {}
+
+    logger.info("spotdl exit=%s for %s", process.returncode, spotify_url)
+    if process.stdout:
+        logger.debug("spotdl stdout: %s", process.stdout[-4000:])
+    if process.stderr:
+        logger.warning("spotdl stderr: %s", process.stderr[-4000:])
+    if process.returncode != 0:
+        return {}
+
+    return {
+        path.stem: str(path)
+        for path in Path(output_dir).glob("*.mp3")
+        if path.is_file()
+    }
+
+
+def download_image(url):
+    try:
+        response = requests.get(url, timeout=10)
+        response.raise_for_status()
+        return response.content
+    except Exception as exc:
+        logger.warning("Image download error: %s", exc)
         return None
 
-def download_from_url(url):
+
+def download_social_media(url, output_dir):
+    """Download a TikTok/Instagram post into output_dir and return its file path."""
     ydl_opts = {
-        'format': 'best',
-        'outtmpl': 'media.%(ext)s'
+        "format": "best[ext=mp4]/best",
+        "outtmpl": os.path.join(output_dir, "media.%(ext)s"),
+        "quiet": True,
+        "noplaylist": True,
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        filename = ydl.prepare_filename(info)
-        return filename
+        ydl.extract_info(url, download=True)
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    url = update.message.text.strip()
+    files = [path for path in Path(output_dir).iterdir() if path.is_file()]
+    return files[0] if files else None
+
+
+async def send_audio(update: Update, file_path, info):
+    size = os.path.getsize(file_path)
+    if size > TELEGRAM_AUDIO_LIMIT:
+        logger.warning("Skipping %s (%s bytes): exceeds Telegram's 50 MB limit", file_path, size)
+        await update.message.reply_text(
+            f"⚠️ حجم الملف ({size // (1024 * 1024)} MB) يتجاوز حد Telegram (50 MB)."
+        )
+        return
+
+    cover = None
+    if info.get("image_url"):
+        cover = await asyncio.to_thread(download_image, info["image_url"])
+
+    title = (info.get("title") or "Spotify track")[:64]
+    performer = (info.get("performer") or "")[:64]
+    caption = f"🎵 {title}"
+    if performer:
+        caption += f"\n👤 {performer}"
+
+    kwargs = {"audio": open(file_path, "rb"), "title": title, "caption": caption[:1024]}
+    if performer:
+        kwargs["performer"] = performer
+    if cover:
+        kwargs["thumbnail"] = cover
 
     try:
-        if "spotify.com/album/" in url:
-            await update.message.reply_text("🎧 تحميل الألبوم، المرجو الانتظار...")
-            tracks = get_tracks_from_album(url)
+        await update.message.reply_audio(**kwargs)
+    finally:
+        kwargs["audio"].close()
 
-        elif "spotify.com/playlist/" in url:
-            await update.message.reply_text("🎶 تحميل Playlist، المرجو الانتظار...")
-            tracks = get_tracks_from_playlist(url)
 
-        elif "spotify.com/track/" in url:
-            await update.message.reply_text("🎵 تحميل الأغنية...")
-            tracks = [spotify.track(url.split("/track/")[1].split("?")[0])]
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    spotify_match = SPOTIFY_URL_RE.search(text)
+    is_social = any(domain in text for domain in SOCIAL_DOMAINS)
 
-        elif "tiktok.com" in url or "vm.tiktok.com" in url or "instagram.com" in url:
-            await update.message.reply_text("📥 جاري تحميل الفيديو من TikTok/Instagram...")
-            file_path = download_from_url(url)
-            await update.message.reply_video(video=open(file_path, 'rb'))
-            os.remove(file_path)
-            return
+    if not spotify_match and not is_social:
+        await update.message.reply_text("❗ المرجو إرسال رابط صحيح من Spotify أو TikTok أو Instagram.")
+        return
 
-        else:
-            await update.message.reply_text("❗ المرجو إرسال رابط صحيح من Spotify أو TikTok أو Instagram.")
-            return
+    try:
+        if spotify_match:
+            kind, track_or_list_id = spotify_match.group(1).lower(), spotify_match.group(2)
+            spotify_url = f"https://open.spotify.com/{kind}/{track_or_list_id}"
+            await update.message.reply_text("⏳ جاري التحميل، المرجو الانتظار...")
 
-        if not tracks:
-            await update.message.reply_text("❌ لم أتمكن من الحصول على الأغاني.")
-            return
-
-        track_urls = [track["external_urls"]["spotify"] for track in tracks]
-        mp3_files = download_spotify_mp3s(track_urls)
-
-        if not mp3_files:
-            await update.message.reply_text("❌ حدث خطأ أثناء تحميل الملفات الصوتية.")
-            return
-
-        for track, mp3_file in zip(tracks, mp3_files):
-            title = track["name"]
-            artist = track["artists"][0]["name"]
-            image_url = track["album"]["images"][0]["url"] if "album" in track else None
-
-            cover_path = download_image(image_url, "cover.jpg") if image_url else None
-
-            with open(mp3_file, 'rb') as audio:
-                if cover_path and os.path.exists(cover_path):
-                    with open(cover_path, 'rb') as thumb:
-                        await update.message.reply_audio(
-                            audio=audio,
-                            title=title,
-                            performer=artist,
-                            caption=f"🎵 {title}\n👤 {artist}",
-                            thumbnail=thumb
-                        )
-                else:
-                    await update.message.reply_audio(
-                        audio=audio,
-                        title=title,
-                        performer=artist,
-                        caption=f"🎵 {title}\n👤 {artist}"
+            with tempfile.TemporaryDirectory(prefix="tg-dl-") as temp_dir:
+                files = await asyncio.to_thread(download_spotify_mp3s, spotify_url, temp_dir)
+                if not files:
+                    await update.message.reply_text(
+                        "❌ حدث خطأ أثناء تحميل الملفات الصوتية. "
+                        "تأكد من توفر ffmpeg ومن إعدادات spotdl."
                     )
+                    return
 
-            os.remove(mp3_file)
-            if cover_path and os.path.exists(cover_path):
-                os.remove(cover_path)
+                for track_id, file_path in files.items():
+                    info = await asyncio.to_thread(get_spotify_track_info, track_id)
+                    await send_audio(update, file_path, info)
 
-        await update.message.reply_text("✅ تم إرسال جميع الأغاني!")
+            await update.message.reply_text("✅ تم إرسال جميع الأغاني!")
+            return
 
-    except Exception as e:
-        tb_str = traceback.format_exc()
-        print("Error:", e)
-        print(tb_str)
-        await update.message.reply_text(f"⚠️ وقع خطأ أثناء المعالجة:\n{str(e)}\n\n{tb_str}")
+        await update.message.reply_text("📥 جاري تحميل الفيديو من TikTok/Instagram...")
+        with tempfile.TemporaryDirectory(prefix="tg-dl-") as temp_dir:
+            file_path = await asyncio.to_thread(download_social_media, text, temp_dir)
+            if not file_path:
+                await update.message.reply_text("❌ لم أتمكن من تحميل الفيديو.")
+                return
 
-# تشغيل البوت
-app = ApplicationBuilder().token(BOT_TOKEN).build()
-app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-app.run_polling()
+            try:
+                with open(file_path, "rb") as video:
+                    await update.message.reply_video(video=video)
+            except Exception:
+                with open(file_path, "rb") as document:
+                    await update.message.reply_document(document=document)
+
+    except Exception as exc:
+        logger.error("Error while handling message: %s\n%s", exc, traceback.format_exc())
+        await update.message.reply_text("⚠️ وقع خطأ أثناء المعالجة، حاول مرة أخرى لاحقًا.")
+
+
+def main():
+    if not BOT_TOKEN:
+        logger.error("BOT_TOKEN is not set. Add it in the Env tab and restart.")
+        raise SystemExit(1)
+
+    if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET):
+        logger.warning(
+            "SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET are not set - starting without them. "
+            "Spotify downloads will still work via spotdl, but metadata uses the public "
+            "oEmbed fallback. For full metadata, add both as secret variables in the "
+            "Env tab from https://developer.spotify.com/dashboard"
+        )
+
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
