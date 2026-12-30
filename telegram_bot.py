@@ -16,7 +16,13 @@ from dotenv import load_dotenv
 from spotipy.oauth2 import SpotifyClientCredentials
 from telegram import Update
 from telegram.error import BadRequest
-from telegram.ext import ApplicationBuilder, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 load_dotenv()
 
@@ -233,6 +239,15 @@ async def send_video(update: Update, file_path):
             await update.message.reply_document(document=document)
 
 
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "👋 Send me a link and I'll download it for you:\n"
+        "• TikTok, Instagram or X videos\n"
+        "• Spotify tracks, albums or playlists (as MP3)\n\n"
+        "Files must be 50 MB or smaller."
+    )
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     spotify_match = SPOTIFY_URL_RE.search(text)
@@ -308,6 +323,7 @@ def main():
         .concurrent_updates(True)
         .build()
     )
+    app.add_handler(CommandHandler(["start", "help"], start))
     app.add_handler(MessageHandler(
         filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message
     ))
