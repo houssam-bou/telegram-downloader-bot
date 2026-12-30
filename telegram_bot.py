@@ -36,7 +36,7 @@ try:
 except ValueError:
     DOWNLOAD_TIMEOUT = 900
 
-TELEGRAM_AUDIO_LIMIT = 50 * 1024 * 1024  # 50 MB max upload for bot-sent audio
+TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024  # 50 MB max for any file a bot uploads
 
 SPOTIFY_URL_RE = re.compile(
     r"(?:https?://(?:open\.)?spotify\.com/(?:(?:intl-)?[a-z]{2}/)?|spotify:)"
@@ -44,6 +44,9 @@ SPOTIFY_URL_RE = re.compile(
     re.IGNORECASE,
 )
 SOCIAL_DOMAINS = ("tiktok.com", "instagram.com", "x.com", "twitter.com")
+
+MAX_CONCURRENT_DOWNLOADS = 3
+download_slots = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 
 _spotify_client = None
 
@@ -137,16 +140,18 @@ def download_spotify_mp3s(spotify_url, output_dir):
         )
     except subprocess.TimeoutExpired:
         logger.error("spotdl timed out after %ss for %s", DOWNLOAD_TIMEOUT, spotify_url)
-        return {}
+        return find_mp3s(output_dir)
 
     logger.info("spotdl exit=%s for %s", process.returncode, spotify_url)
     if process.stdout:
         logger.debug("spotdl stdout: %s", process.stdout[-4000:])
     if process.stderr:
         logger.warning("spotdl stderr: %s", process.stderr[-4000:])
-    if process.returncode != 0:
-        return {}
+    # Keep whatever finished, even if some tracks of a playlist failed.
+    return find_mp3s(output_dir)
 
+
+def find_mp3s(output_dir):
     return {
         path.stem: str(path)
         for path in Path(output_dir).glob("*.mp3")
@@ -182,12 +187,12 @@ def download_social_media(url, output_dir):
 
 async def send_audio(update: Update, file_path, info):
     size = os.path.getsize(file_path)
-    if size > TELEGRAM_AUDIO_LIMIT:
+    if size > TELEGRAM_UPLOAD_LIMIT:
         logger.warning("Skipping %s (%s bytes): exceeds Telegram's 50 MB limit", file_path, size)
         await update.message.reply_text(
             f"⚠️ The file is {size // (1024 * 1024)} MB, over Telegram's 50 MB limit."
         )
-        return
+        return False
 
     cover = None
     if info.get("image_url"):
@@ -209,9 +214,17 @@ async def send_audio(update: Update, file_path, info):
         await update.message.reply_audio(**kwargs)
     finally:
         kwargs["audio"].close()
+    return True
 
 
 async def send_video(update: Update, file_path):
+    size = os.path.getsize(file_path)
+    if size > TELEGRAM_UPLOAD_LIMIT:
+        await update.message.reply_text(
+            f"⚠️ The video is {size // (1024 * 1024)} MB, over Telegram's 50 MB limit."
+        )
+        return
+
     try:
         with open(file_path, "rb") as video:
             await update.message.reply_video(video=video)
@@ -236,7 +249,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("⏳ Downloading, please wait...")
 
             with tempfile.TemporaryDirectory(prefix="tg-dl-") as temp_dir:
-                files = await asyncio.to_thread(download_spotify_mp3s, spotify_url, temp_dir)
+                async with download_slots:
+                    files = await asyncio.to_thread(download_spotify_mp3s, spotify_url, temp_dir)
                 if not files:
                     await update.message.reply_text(
                         "❌ I couldn't download the audio files. "
@@ -244,16 +258,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                     return
 
+                sent = 0
                 for track_id, file_path in files.items():
                     info = await asyncio.to_thread(get_spotify_track_info, track_id)
-                    await send_audio(update, file_path, info)
+                    sent += await send_audio(update, file_path, info)
 
-            await update.message.reply_text("✅ All songs have been sent!")
+            await update.message.reply_text(f"✅ Sent {sent} of {len(files)} songs.")
             return
 
         await update.message.reply_text("📥 Downloading the video...")
         with tempfile.TemporaryDirectory(prefix="tg-dl-") as temp_dir:
-            files = await asyncio.to_thread(download_social_media, social_url, temp_dir)
+            async with download_slots:
+                files = await asyncio.to_thread(download_social_media, social_url, temp_dir)
             if not files:
                 await update.message.reply_text("❌ I couldn't download the video.")
                 return
@@ -261,6 +277,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for file_path in files:
                 await send_video(update, file_path)
 
+    except yt_dlp.utils.DownloadError as exc:
+        logger.warning("Download failed: %s", exc)
+        await update.message.reply_text(
+            "❌ I couldn't download this post. It may be private, age-restricted, "
+            "removed, or contain no video."
+        )
     except Exception as exc:
         logger.error("Error while handling message: %s\n%s", exc, traceback.format_exc())
         await update.message.reply_text("⚠️ Something went wrong. Please try again later.")
@@ -279,7 +301,13 @@ def main():
             "Env tab from https://developer.spotify.com/dashboard"
         )
 
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .media_write_timeout(300)
+        .concurrent_updates(True)
+        .build()
+    )
     app.add_handler(MessageHandler(
         filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message
     ))
