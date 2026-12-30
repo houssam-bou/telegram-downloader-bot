@@ -7,6 +7,7 @@ import sys
 import tempfile
 import traceback
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 import spotipy
@@ -44,6 +45,24 @@ SPOTIFY_URL_RE = re.compile(
 SOCIAL_DOMAINS = ("tiktok.com", "instagram.com")
 
 _spotify_client = None
+
+
+def find_social_url(text):
+    """Return the first link in text that points to a supported site, or None."""
+    for word in text.split():
+        candidate = word.strip("<>()[]\"'.,!?")
+        if "://" not in candidate:
+            candidate = f"https://{candidate}"
+        try:
+            parsed = urlparse(candidate)
+            host = parsed.hostname or ""
+        except ValueError:
+            continue
+        if parsed.scheme in ("http", "https") and any(
+            host == domain or host.endswith(f".{domain}") for domain in SOCIAL_DOMAINS
+        ):
+            return candidate
+    return None
 
 
 def get_spotify_client():
@@ -193,9 +212,9 @@ async def send_audio(update: Update, file_path, info):
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     spotify_match = SPOTIFY_URL_RE.search(text)
-    is_social = any(domain in text for domain in SOCIAL_DOMAINS)
+    social_url = find_social_url(text)
 
-    if not spotify_match and not is_social:
+    if not spotify_match and not social_url:
         await update.message.reply_text("❗ Please send a valid Spotify, TikTok or Instagram link.")
         return
 
@@ -223,7 +242,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await update.message.reply_text("📥 Downloading the video from TikTok/Instagram...")
         with tempfile.TemporaryDirectory(prefix="tg-dl-") as temp_dir:
-            file_path = await asyncio.to_thread(download_social_media, text, temp_dir)
+            file_path = await asyncio.to_thread(download_social_media, social_url, temp_dir)
             if not file_path:
                 await update.message.reply_text("❌ I couldn't download the video.")
                 return
@@ -254,7 +273,9 @@ def main():
         )
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(MessageHandler(
+        filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message
+    ))
     app.run_polling()
 
 
