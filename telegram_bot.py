@@ -277,6 +277,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for file_path in files:
                 await send_video(update, file_path)
 
+    except yt_dlp.utils.DownloadError as exc:
+        logger.warning("Download failed: %s", exc)
+        await update.message.reply_text(
+            "❌ I couldn't download this post. It may be private, age-restricted, "
+            "removed, or contain no video."
+        )
     except Exception as exc:
         logger.error("Error while handling message: %s\n%s", exc, traceback.format_exc())
         await update.message.reply_text("⚠️ Something went wrong. Please try again later.")
