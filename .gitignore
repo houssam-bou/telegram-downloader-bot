@@ -3,3 +3,9 @@ __pycache__/
 *.pyc
 *.mp3
 cover.jpg
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+cookies.txt
+*.log
