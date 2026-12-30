@@ -164,7 +164,7 @@ async def send_audio(update: Update, file_path, info):
     if size > TELEGRAM_AUDIO_LIMIT:
         logger.warning("Skipping %s (%s bytes): exceeds Telegram's 50 MB limit", file_path, size)
         await update.message.reply_text(
-            f"⚠️ حجم الملف ({size // (1024 * 1024)} MB) يتجاوز حد Telegram (50 MB)."
+            f"⚠️ The file is {size // (1024 * 1024)} MB, over Telegram's 50 MB limit."
         )
         return
 
@@ -196,21 +196,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     is_social = any(domain in text for domain in SOCIAL_DOMAINS)
 
     if not spotify_match and not is_social:
-        await update.message.reply_text("❗ المرجو إرسال رابط صحيح من Spotify أو TikTok أو Instagram.")
+        await update.message.reply_text("❗ Please send a valid Spotify, TikTok or Instagram link.")
         return
 
     try:
         if spotify_match:
             kind, track_or_list_id = spotify_match.group(1).lower(), spotify_match.group(2)
             spotify_url = f"https://open.spotify.com/{kind}/{track_or_list_id}"
-            await update.message.reply_text("⏳ جاري التحميل، المرجو الانتظار...")
+            await update.message.reply_text("⏳ Downloading, please wait...")
 
             with tempfile.TemporaryDirectory(prefix="tg-dl-") as temp_dir:
                 files = await asyncio.to_thread(download_spotify_mp3s, spotify_url, temp_dir)
                 if not files:
                     await update.message.reply_text(
-                        "❌ حدث خطأ أثناء تحميل الملفات الصوتية. "
-                        "تأكد من توفر ffmpeg ومن إعدادات spotdl."
+                        "❌ I couldn't download the audio files. "
+                        "Please try again later."
                     )
                     return
 
@@ -218,14 +218,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     info = await asyncio.to_thread(get_spotify_track_info, track_id)
                     await send_audio(update, file_path, info)
 
-            await update.message.reply_text("✅ تم إرسال جميع الأغاني!")
+            await update.message.reply_text("✅ All songs have been sent!")
             return
 
-        await update.message.reply_text("📥 جاري تحميل الفيديو من TikTok/Instagram...")
+        await update.message.reply_text("📥 Downloading the video from TikTok/Instagram...")
         with tempfile.TemporaryDirectory(prefix="tg-dl-") as temp_dir:
             file_path = await asyncio.to_thread(download_social_media, text, temp_dir)
             if not file_path:
-                await update.message.reply_text("❌ لم أتمكن من تحميل الفيديو.")
+                await update.message.reply_text("❌ I couldn't download the video.")
                 return
 
             try:
@@ -237,7 +237,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     except Exception as exc:
         logger.error("Error while handling message: %s\n%s", exc, traceback.format_exc())
-        await update.message.reply_text("⚠️ وقع خطأ أثناء المعالجة، حاول مرة أخرى لاحقًا.")
+        await update.message.reply_text("⚠️ Something went wrong. Please try again later.")
 
 
 def main():
