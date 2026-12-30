@@ -15,6 +15,7 @@ import yt_dlp
 from dotenv import load_dotenv
 from spotipy.oauth2 import SpotifyClientCredentials
 from telegram import Update
+from telegram.error import BadRequest
 from telegram.ext import ApplicationBuilder, ContextTypes, MessageHandler, filters
 
 load_dotenv()
@@ -42,7 +43,7 @@ SPOTIFY_URL_RE = re.compile(
     r"(track|album|playlist)[/:]([A-Za-z0-9]{22})",
     re.IGNORECASE,
 )
-SOCIAL_DOMAINS = ("tiktok.com", "instagram.com")
+SOCIAL_DOMAINS = ("tiktok.com", "instagram.com", "x.com", "twitter.com")
 
 _spotify_client = None
 
@@ -164,18 +165,19 @@ def download_image(url):
 
 
 def download_social_media(url, output_dir):
-    """Download a TikTok/Instagram post into output_dir and return its file path."""
+    """Download a post's videos into output_dir and return their file paths."""
     ydl_opts = {
-        "format": "best[ext=mp4]/best",
-        "outtmpl": os.path.join(output_dir, "media.%(ext)s"),
+        "format": "best[ext=mp4]/bv*+ba/best",
+        # Numbered names so that posts with several videos don't overwrite each other.
+        "outtmpl": os.path.join(output_dir, "media_%(autonumber)s.%(ext)s"),
+        "socket_timeout": 30,
         "quiet": True,
         "noplaylist": True,
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         ydl.extract_info(url, download=True)
 
-    files = [path for path in Path(output_dir).iterdir() if path.is_file()]
-    return files[0] if files else None
+    return sorted(path for path in Path(output_dir).iterdir() if path.is_file())
 
 
 async def send_audio(update: Update, file_path, info):
@@ -209,13 +211,22 @@ async def send_audio(update: Update, file_path, info):
         kwargs["audio"].close()
 
 
+async def send_video(update: Update, file_path):
+    try:
+        with open(file_path, "rb") as video:
+            await update.message.reply_video(video=video)
+    except BadRequest:
+        with open(file_path, "rb") as document:
+            await update.message.reply_document(document=document)
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     spotify_match = SPOTIFY_URL_RE.search(text)
     social_url = find_social_url(text)
 
     if not spotify_match and not social_url:
-        await update.message.reply_text("❗ Please send a valid Spotify, TikTok or Instagram link.")
+        await update.message.reply_text("❗ Please send a valid Spotify, TikTok, Instagram or X link.")
         return
 
     try:
@@ -240,19 +251,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("✅ All songs have been sent!")
             return
 
-        await update.message.reply_text("📥 Downloading the video from TikTok/Instagram...")
+        await update.message.reply_text("📥 Downloading the video...")
         with tempfile.TemporaryDirectory(prefix="tg-dl-") as temp_dir:
-            file_path = await asyncio.to_thread(download_social_media, social_url, temp_dir)
-            if not file_path:
+            files = await asyncio.to_thread(download_social_media, social_url, temp_dir)
+            if not files:
                 await update.message.reply_text("❌ I couldn't download the video.")
                 return
 
-            try:
-                with open(file_path, "rb") as video:
-                    await update.message.reply_video(video=video)
-            except Exception:
-                with open(file_path, "rb") as document:
-                    await update.message.reply_document(document=document)
+            for file_path in files:
+                await send_video(update, file_path)
 
     except Exception as exc:
         logger.error("Error while handling message: %s\n%s", exc, traceback.format_exc())
