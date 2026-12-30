@@ -45,6 +45,9 @@ SPOTIFY_URL_RE = re.compile(
 )
 SOCIAL_DOMAINS = ("tiktok.com", "instagram.com", "x.com", "twitter.com")
 
+MAX_CONCURRENT_DOWNLOADS = 3
+download_slots = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+
 _spotify_client = None
 
 
@@ -244,7 +247,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("⏳ Downloading, please wait...")
 
             with tempfile.TemporaryDirectory(prefix="tg-dl-") as temp_dir:
-                files = await asyncio.to_thread(download_spotify_mp3s, spotify_url, temp_dir)
+                async with download_slots:
+                    files = await asyncio.to_thread(download_spotify_mp3s, spotify_url, temp_dir)
                 if not files:
                     await update.message.reply_text(
                         "❌ I couldn't download the audio files. "
@@ -262,7 +266,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await update.message.reply_text("📥 Downloading the video...")
         with tempfile.TemporaryDirectory(prefix="tg-dl-") as temp_dir:
-            files = await asyncio.to_thread(download_social_media, social_url, temp_dir)
+            async with download_slots:
+                files = await asyncio.to_thread(download_social_media, social_url, temp_dir)
             if not files:
                 await update.message.reply_text("❌ I couldn't download the video.")
                 return
@@ -288,7 +293,13 @@ def main():
             "Env tab from https://developer.spotify.com/dashboard"
         )
 
-    app = ApplicationBuilder().token(BOT_TOKEN).media_write_timeout(300).build()
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .media_write_timeout(300)
+        .concurrent_updates(True)
+        .build()
+    )
     app.add_handler(MessageHandler(
         filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message
     ))
