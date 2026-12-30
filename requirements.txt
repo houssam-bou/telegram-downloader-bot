@@ -1,6 +1,6 @@
-python-telegram-bot
-spotipy
-yt-dlp
-requests
-python-dotenv
-spotdl
+python-telegram-bot>=22,<23
+spotipy>=2.26,<3
+yt-dlp>=2026.12.12
+requests>=2.32,<3
+python-dotenv>=1.0,<2
+spotdl>=4.6,<5
