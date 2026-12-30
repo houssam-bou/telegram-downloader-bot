@@ -36,7 +36,7 @@ try:
 except ValueError:
     DOWNLOAD_TIMEOUT = 900
 
-TELEGRAM_AUDIO_LIMIT = 50 * 1024 * 1024  # 50 MB max upload for bot-sent audio
+TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024  # 50 MB max for any file a bot uploads
 
 SPOTIFY_URL_RE = re.compile(
     r"(?:https?://(?:open\.)?spotify\.com/(?:(?:intl-)?[a-z]{2}/)?|spotify:)"
@@ -182,12 +182,12 @@ def download_social_media(url, output_dir):
 
 async def send_audio(update: Update, file_path, info):
     size = os.path.getsize(file_path)
-    if size > TELEGRAM_AUDIO_LIMIT:
+    if size > TELEGRAM_UPLOAD_LIMIT:
         logger.warning("Skipping %s (%s bytes): exceeds Telegram's 50 MB limit", file_path, size)
         await update.message.reply_text(
             f"⚠️ The file is {size // (1024 * 1024)} MB, over Telegram's 50 MB limit."
         )
-        return
+        return False
 
     cover = None
     if info.get("image_url"):
@@ -209,9 +209,17 @@ async def send_audio(update: Update, file_path, info):
         await update.message.reply_audio(**kwargs)
     finally:
         kwargs["audio"].close()
+    return True
 
 
 async def send_video(update: Update, file_path):
+    size = os.path.getsize(file_path)
+    if size > TELEGRAM_UPLOAD_LIMIT:
+        await update.message.reply_text(
+            f"⚠️ The video is {size // (1024 * 1024)} MB, over Telegram's 50 MB limit."
+        )
+        return
+
     try:
         with open(file_path, "rb") as video:
             await update.message.reply_video(video=video)
@@ -244,11 +252,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                     return
 
+                sent = 0
                 for track_id, file_path in files.items():
                     info = await asyncio.to_thread(get_spotify_track_info, track_id)
-                    await send_audio(update, file_path, info)
+                    sent += await send_audio(update, file_path, info)
 
-            await update.message.reply_text("✅ All songs have been sent!")
+            await update.message.reply_text(f"✅ Sent {sent} of {len(files)} songs.")
             return
 
         await update.message.reply_text("📥 Downloading the video...")
@@ -279,7 +288,7 @@ def main():
             "Env tab from https://developer.spotify.com/dashboard"
         )
 
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app = ApplicationBuilder().token(BOT_TOKEN).media_write_timeout(300).build()
     app.add_handler(MessageHandler(
         filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message
     ))
