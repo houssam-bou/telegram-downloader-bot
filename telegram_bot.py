@@ -140,16 +140,18 @@ def download_spotify_mp3s(spotify_url, output_dir):
         )
     except subprocess.TimeoutExpired:
         logger.error("spotdl timed out after %ss for %s", DOWNLOAD_TIMEOUT, spotify_url)
-        return {}
+        return find_mp3s(output_dir)
 
     logger.info("spotdl exit=%s for %s", process.returncode, spotify_url)
     if process.stdout:
         logger.debug("spotdl stdout: %s", process.stdout[-4000:])
     if process.stderr:
         logger.warning("spotdl stderr: %s", process.stderr[-4000:])
-    if process.returncode != 0:
-        return {}
+    # Keep whatever finished, even if some tracks of a playlist failed.
+    return find_mp3s(output_dir)
 
+
+def find_mp3s(output_dir):
     return {
         path.stem: str(path)
         for path in Path(output_dir).glob("*.mp3")
